@@ -1,18 +1,90 @@
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Optional
-import anthropic
+from dotenv import load_dotenv
+from google import genai
 import json
 import os
-from dotenv import load_dotenv
-from datetime import datetime
+import re
 
+# Load environment variables
 load_dotenv()
 
 app = FastAPI(title="AI Study Planner API", version="1.0.0")
 
-# CORS — allow React frontend
+# ─── Gemini Configuration ─────────────────────────────────
+
+api_key = os.getenv("GEMINI_API_KEY")
+
+client = genai.Client(api_key=api_key) if api_key else None
+
+MODEL_NAME = "gemini-2.5-flash"
+
+
+def get_ai_response(prompt: str) -> str:
+    """Generate a response using Google Gemini."""
+
+    if client is None:
+        raise HTTPException(
+            status_code=503,
+            detail="GEMINI_API_KEY is missing. Configure it in Render Environment Variables."
+        )
+
+    try:
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=prompt
+        )
+
+        if not response.text:
+            raise HTTPException(
+                status_code=500,
+                detail="Gemini returned an empty response."
+            )
+
+        return response.text.strip()
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        print("Gemini API error:", str(e))
+        raise HTTPException(
+            status_code=502,
+            detail="AI service error. Please try again later."
+        )
+
+
+def extract_json(raw: str):
+    """Extract JSON from Gemini response."""
+
+    raw = raw.strip()
+
+    # Remove Markdown code fences
+    raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\s*```$", "", raw)
+
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        # Try extracting the first JSON object
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+
+        if match:
+            try:
+                return json.loads(match.group())
+            except json.JSONDecodeError:
+                pass
+
+        raise HTTPException(
+            status_code=500,
+            detail="AI returned malformed JSON. Please try again."
+        )
+
+
+# ─── CORS Configuration ───────────────────────────────────
 
 app.add_middleware(
     CORSMiddleware,
@@ -27,25 +99,26 @@ app.add_middleware(
 )
 
 
-client = anthropic.Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-
 # ─── Models ───────────────────────────────────────────────
 
 class Subject(BaseModel):
     name: str
-    difficulty: int        # 1-5
-    urgency: int           # 1-5
+    difficulty: int
+    urgency: int
     hours_needed: float
     deadline: Optional[str] = None
+
 
 class ScheduleRequest(BaseModel):
     subjects: List[Subject]
     available_hours_per_day: float
     study_days: int
 
+
 class ChatMessage(BaseModel):
     message: str
     history: Optional[List[dict]] = []
+
 
 class MissedTask(BaseModel):
     subject: str
@@ -53,126 +126,198 @@ class MissedTask(BaseModel):
     completed_hours: float
     date: str
 
+
 class RecommendationRequest(BaseModel):
     missed_tasks: List[MissedTask]
     upcoming_subjects: List[Subject]
+
 
 # ─── Health Check ─────────────────────────────────────────
 
 @app.get("/")
 def root():
-    return {"status": "AI Study Planner API is running 🚀"}
+    return {
+        "status": "AI Study Planner API is running 🚀",
+        "ai_provider": "Google Gemini"
+    }
+
 
 # ─── 1. Auto-Generate Study Schedule ──────────────────────
 
 @app.post("/api/schedule")
 async def generate_schedule(req: ScheduleRequest):
+
     subjects_info = "\n".join([
-        f"- {s.name}: difficulty={s.difficulty}/5, urgency={s.urgency}/5, "
-        f"hours needed={s.hours_needed}h, deadline={s.deadline or 'none'}"
+        f"- {s.name}: difficulty={s.difficulty}/5, "
+        f"urgency={s.urgency}/5, "
+        f"hours needed={s.hours_needed}h, "
+        f"deadline={s.deadline or 'none'}"
         for s in req.subjects
     ])
 
     prompt = f"""You are an expert academic study planner AI.
 
 A student has the following subjects to study:
+
 {subjects_info}
 
-Available study time: {req.available_hours_per_day} hours/day over {req.study_days} days.
+Available study time: {req.available_hours_per_day} hours/day
+Number of study days: {req.study_days}
 
-Generate an optimized day-by-day study schedule. Use priority scoring based on difficulty × urgency.
-Return ONLY a valid JSON object (no markdown, no explanation) in this exact format:
+Generate an optimized day-by-day study schedule.
+
+Rules:
+1. Prioritize subjects using difficulty × urgency.
+2. Do not exceed available study hours per day.
+3. Distribute study sessions sensibly.
+4. Cover all subjects.
+5. Consider deadlines.
+6. Give a practical focus tip for each session.
+
+Return ONLY a valid JSON object in this exact format:
+
 {{
-  "priority_scores": [{{"subject": "...", "score": 0.0, "reason": "..."}}],
+  "priority_scores": [
+    {{
+      "subject": "...",
+      "score": 0.0,
+      "reason": "..."
+    }}
+  ],
   "schedule": [
     {{
       "day": 1,
       "date_label": "Day 1",
-      "sessions": [{{"subject": "...", "hours": 0.0, "focus_tip": "..."}}],
+      "sessions": [
+        {{
+          "subject": "...",
+          "hours": 0.0,
+          "focus_tip": "..."
+        }}
+      ],
       "total_hours": 0.0
     }}
   ],
   "summary": "..."
-}}"""
+}}
 
-    message = client.messages.create(
-        model="claude-opus-4-5",
-        max_tokens=2000,
-        messages=[{"role": "user", "content": prompt}]
-    )
+Do not include Markdown or explanations outside the JSON.
+"""
 
-    raw = message.content[0].text.strip()
-    # Strip markdown fences if present
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=500, detail="AI returned malformed JSON. Try again.")
+    raw = get_ai_response(prompt)
+
+    return extract_json(raw)
+
 
 # ─── 2. Chat Study Assistant ──────────────────────────────
 
 @app.post("/api/chat")
 async def chat_assistant(req: ChatMessage):
-    system_prompt = """You are a friendly, motivating AI study assistant for university students.
-You help with study strategies, time management, subject explanations, stress management, and exam tips.
-Keep responses concise (under 150 words), warm, and actionable. Use bullet points when listing steps.
-Avoid generic advice — be specific and practical."""
 
-    messages = req.history + [{"role": "user", "content": req.message}]
+    system_prompt = """You are a friendly and motivating AI study assistant
+for university students.
 
-    response = client.messages.create(
-        model="claude-opus-4-5",
-        max_tokens=400,
-        system=system_prompt,
-        messages=messages
-    )
+You help with:
+- Study strategies
+- Time management
+- Subject explanations
+- Stress management
+- Exam preparation
+- Productivity
+- Learning techniques
 
-    return {"reply": response.content[0].text, "role": "assistant"}
+Keep responses concise (under 150 words), warm and actionable.
+
+Use bullet points when listing steps.
+Avoid generic advice. Give specific and practical suggestions.
+"""
+
+    history_text = ""
+
+    if req.history:
+        for item in req.history[-10:]:
+            role = item.get("role", "user")
+            content = item.get("content", "")
+
+            if role in ["user", "assistant"] and isinstance(content, str):
+                history_text += f"\n{role}: {content}"
+
+    prompt = f"""{system_prompt}
+
+Previous conversation:
+{history_text}
+
+Current student message:
+{req.message}
+
+Respond helpfully to the student.
+"""
+
+    reply = get_ai_response(prompt)
+
+    return {
+        "reply": reply,
+        "role": "assistant"
+    }
+
 
 # ─── 3. Smart Recommendations for Missed Tasks ────────────
 
 @app.post("/api/recommendations")
 async def get_recommendations(req: RecommendationRequest):
+
     missed_info = "\n".join([
-        f"- {t.subject}: planned {t.planned_hours}h but completed only {t.completed_hours}h on {t.date}"
+        f"- {t.subject}: planned {t.planned_hours}h "
+        f"but completed only {t.completed_hours}h on {t.date}"
         for t in req.missed_tasks
     ])
 
     upcoming_info = "\n".join([
-        f"- {s.name}: difficulty={s.difficulty}/5, urgency={s.urgency}/5, deadline={s.deadline or 'none'}"
+        f"- {s.name}: difficulty={s.difficulty}/5, "
+        f"urgency={s.urgency}/5, "
+        f"deadline={s.deadline or 'none'}"
         for s in req.upcoming_subjects
     ])
 
-    prompt = f"""A student has missed some study sessions:
+    prompt = f"""You are an intelligent academic study planner.
+
+A student has missed some study sessions:
+
 {missed_info}
 
 Upcoming subjects:
+
 {upcoming_info}
 
-Provide adaptive recommendations to recover from the missed tasks while keeping upcoming subjects on track.
-Return ONLY valid JSON (no markdown):
+Provide adaptive recommendations to recover from missed tasks
+while keeping upcoming subjects on track.
+
+Rules:
+1. Avoid overloading the student's schedule.
+2. Prioritize urgent and difficult subjects.
+3. Suggest realistic recovery hours.
+4. Consider upcoming deadlines.
+5. Give motivational but practical advice.
+
+Return ONLY valid JSON in this exact format:
+
 {{
-  "recovery_plan": [{{"subject": "...", "action": "...", "extra_hours": 0.0, "priority": "high/medium/low"}}],
+  "recovery_plan": [
+    {{
+      "subject": "...",
+      "action": "...",
+      "extra_hours": 0.0,
+      "priority": "high/medium/low"
+    }}
+  ],
   "motivational_message": "...",
   "weekly_adjustment": "...",
   "risk_subjects": ["..."]
-}}"""
+}}
 
-    message = client.messages.create(
-        model="claude-opus-4-5",
-        max_tokens=1000,
-        messages=[{"role": "user", "content": prompt}]
-    )
+Do not include Markdown or explanations outside the JSON.
+"""
 
-    raw = message.content[0].text.strip()
-    if raw.startswith("```"):
-        raw = raw.split("```")[1]
-        if raw.startswith("json"):
-            raw = raw[4:]
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=500, detail="AI returned malformed JSON. Try again.")
+    raw = get_ai_response(prompt)
+
+    return extract_json(raw)
